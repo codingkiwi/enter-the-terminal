@@ -25,8 +25,9 @@ use winit::window::Window;
 
 use crate::config::{Config, Font, LookConfig};
 use crate::glyphs;
+use crate::help;
 use crate::hud::{self, Boot, Stats};
-use crate::layout::Rect;
+use crate::layout::{Divider, Rect};
 use crate::look::Look;
 use crate::palette::{self, Rgb};
 use crate::post::PostFx;
@@ -37,6 +38,8 @@ const TITLE_MAX_CHARS: usize = 48;
 const TAB_MAX_CHARS: usize = 18;
 /// Row-cache key for the start-up readout, which is not a real pane.
 const BOOT_PANE: u64 = u64::MAX;
+/// Row-cache key for the shortcuts screen.
+const HELP_PANE: u64 = u64::MAX - 1;
 
 const BOLD: u8 = 1;
 const ITALIC: u8 = 2;
@@ -173,8 +176,8 @@ pub struct Renderer {
     rows: HashMap<u64, Vec<RowCache>>,
     /// Panes drawn in the current picture and where.
     drawn: Vec<(u64, Rect)>,
-    /// Horizontal extent of each tab label in the title bar.
-    tab_hits: Vec<(f32, f32)>,
+    /// Horizontal extent of each clickable item in the title bar.
+    hits: Vec<(f32, f32, HudHit)>,
 
     quad_pipeline: wgpu::RenderPipeline,
     quad_buffer: wgpu::Buffer,
@@ -322,7 +325,7 @@ impl Renderer {
             layout,
             rows: HashMap::new(),
             drawn: Vec::new(),
-            tab_hits: Vec::new(),
+            hits: Vec::new(),
             quad_pipeline,
             quad_buffer,
             quad_capacity,
@@ -453,12 +456,12 @@ impl Renderer {
         }
     }
 
-    /// Which tab label in the title bar a picture position is on.
-    pub fn tab_at(&self, x: f32, y: f32) -> Option<usize> {
+    /// Which clickable item of the title bar a picture position is on.
+    pub fn hud_at(&self, x: f32, y: f32) -> Option<HudHit> {
         if y >= self.layout.bar {
             return None;
         }
-        self.tab_hits.iter().position(|(left, right)| x >= *left && x < *right)
+        self.hits.iter().find(|(left, right, _)| x >= *left && x < *right).map(|(_, _, hit)| *hit)
     }
 
     /// Marks the terminal picture as changed so the next frame redraws it.
@@ -624,6 +627,10 @@ impl Renderer {
         if let Some(boot) = &self.boot {
             let (grid, cursor) = boot_grid(boot, status);
             self.prepare_pane(BOOT_PANE, content, &grid, cursor);
+        } else if scene.help {
+            // The shortcuts screen takes the place of the panes while open.
+            let grid = help_grid(status);
+            self.prepare_pane(HELP_PANE, content, &grid, None);
         } else {
             for pane in &scene.panes {
                 let (grid, cursor) = snapshot(pane.term, self.focused && pane.active);
@@ -636,7 +643,7 @@ impl Renderer {
                 }
             }
             for divider in scene.dividers {
-                self.push_divider(*divider);
+                self.push_divider(divider.rect);
             }
         }
         // Forget shaped rows of panes that are no longer on screen.
@@ -782,38 +789,49 @@ impl Renderer {
         self.push_rect(x1 - thin, y0, x1, y1, palette::hud_dim());
         self.push_brackets([x0, y0, x1, y1], (14.0 * self.scale).round(), thin * 2.0);
 
-        // One tab shows its title in full; several show a label each.
-        let many_tabs = scene.tabs.len() > 1;
-        let mut top_left = vec![
+        let top_left = vec![
             ("HACKTERM".to_string(), palette::hud_bright(), true),
             hud::span(" // ", palette::hud_dim()),
         ];
-        if !many_tabs {
-            let title = scene.tabs.first().map_or("", |(title, _)| title.as_str());
-            top_left.push(hud::span(shorten(title, TITLE_MAX_CHARS), palette::foreground()));
-        }
-        let mut top_right = Vec::new();
+        // The right of the title bar, from the edge inwards. All but the
+        // error notice are buttons.
+        let mut top_right = vec![
+            (
+                vec![
+                    hud::span("PHOSPHOR ", palette::hud_dim()),
+                    hud::span(self.look.phosphor.label(), palette::hud_bright()),
+                ],
+                Some(HudHit::Phosphor),
+            ),
+            (
+                vec![
+                    hud::span("FX ", palette::hud_dim()),
+                    hud::span(self.look.fx.label(), palette::hud_bright()),
+                ],
+                Some(HudHit::Fx),
+            ),
+            (
+                vec![
+                    hud::span("? ", palette::hud_bright()),
+                    hud::span("KEYS", palette::hud_dim()),
+                ],
+                Some(HudHit::Help),
+            ),
+        ];
         if self.config_error {
-            top_right.push(("CONFIG ERROR".to_string(), hud::WARN, true));
-            top_right.push(hud::span("   ", palette::hud_dim()));
+            top_right.push((vec![("CONFIG ERROR".to_string(), hud::WARN, true)], None));
         }
-        top_right.extend([
-            hud::span("FX ", palette::hud_dim()),
-            hud::span(self.look.fx.label(), palette::hud_bright()),
-            hud::span("   PHOSPHOR ", palette::hud_dim()),
-            hud::span(self.look.phosphor.label(), palette::hud_bright()),
-        ]);
-        // An open search takes over the left of the status strip.
-        let bottom_left = match &scene.search {
-            Some((query, found)) => {
+        // An open prompt (search, rename) takes over the left of the status strip.
+        let bottom_left = match &scene.prompt {
+            Some(prompt) => {
                 let mut spans = vec![
-                    hud::span("SEARCH ", palette::hud_dim()),
-                    (format!("{query}\u{2588}"), palette::hud_bright(), true),
+                    hud::span(prompt.label, palette::hud_dim()),
+                    (format!("{}\u{2588}", prompt.text), palette::hud_bright(), true),
                 ];
-                if !query.is_empty() && !found {
-                    spans.push(("   NO MATCH".to_string(), hud::WARN, true));
+                if let Some(warning) = prompt.warning {
+                    spans.push((format!("   {warning}"), hud::WARN, true));
                 }
-                spans.push(hud::span("   ENTER older  SHIFT+ENTER newer  ESC close", palette::hud_dim()));
+                spans.push(hud::span(format!("   {}", prompt.hint), palette::hud_dim()));
                 spans
             }
             None => self.stats.spans(),
@@ -830,13 +848,21 @@ impl Renderer {
         let bottom = self.config.height as f32 - self.layout.bar + top;
 
         self.hud_text.clear();
-        self.tab_hits.clear();
+        self.hits.clear();
         let mut x = left + self.push_hud(top_left, left, false, top);
-        self.push_hud(top_right, right, true, top);
+        let mut edge = right;
+        for (spans, hit) in top_right {
+            let width = self.push_hud(spans, edge, true, top);
+            if let Some(hit) = hit {
+                self.hits.push((edge - width, edge, hit));
+            }
+            edge -= width + (self.cell_w * 3.0).round();
+        }
         self.push_hud(bottom_left, left, false, bottom);
         self.push_hud(bottom_right, right, true, bottom);
 
-        if many_tabs {
+        // One tab shows its title in full; several show a label each.
+        if scene.tabs.len() > 1 {
             let pad = (2.0 * self.scale).round();
             for (index, (title, active)) in scene.tabs.iter().enumerate() {
                 let label = format!(" {} {} ", index + 1, shorten(title, TAB_MAX_CHARS));
@@ -852,9 +878,15 @@ impl Renderer {
                     let (y0, y1) = (top - pad, top + self.cell_h + pad);
                     self.push_rect(start, y0, start + width, y1, palette::hud_bright());
                 }
-                self.tab_hits.push((start, start + width));
+                self.hits.push((start, start + width, HudHit::Tab(index)));
                 x = start + width + (self.cell_w * 0.5).round();
             }
+        } else {
+            let title = scene.tabs.first().map_or("", |(title, _)| title.as_str());
+            let span = hud::span(shorten(title, TITLE_MAX_CHARS), palette::foreground());
+            let start = x.round();
+            let width = self.push_hud(vec![span], start, false, top);
+            self.hits.push((start, start + width, HudHit::Tab(0)));
         }
     }
 
@@ -1074,11 +1106,30 @@ pub struct PaneView<'a> {
 pub struct Scene<'a> {
     pub panes: Vec<PaneView<'a>>,
     /// The gaps between panes.
-    pub dividers: &'a [Rect],
+    pub dividers: &'a [Divider],
     /// Title of each tab and whether it is the current one.
     pub tabs: Vec<(String, bool)>,
-    /// The text being searched for and whether it was found, while a search is open.
-    pub search: Option<(String, bool)>,
+    /// A line being typed into the status strip (search, rename).
+    pub prompt: Option<Prompt>,
+    /// Show the shortcuts screen instead of the panes.
+    pub help: bool,
+}
+
+/// Text being typed into the status strip.
+pub struct Prompt {
+    pub label: &'static str,
+    pub text: String,
+    pub warning: Option<&'static str>,
+    pub hint: &'static str,
+}
+
+/// Something clickable in the title bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudHit {
+    Tab(usize),
+    Fx,
+    Phosphor,
+    Help,
 }
 
 /// The end of `text` that fits in `max` characters, marked when cut.
@@ -1187,6 +1238,47 @@ fn snapshot<T: EventListener>(
     });
 
     (grid, cursor)
+}
+
+/// The keyboard shortcuts laid out as terminal cells: two columns of
+/// sections when there is room, one otherwise.
+fn help_grid(size: GridSize) -> Vec<Vec<CellSnap>> {
+    let mut grid = vec![vec![CellSnap::blank(); size.cols]; size.rows];
+    let mut put = |row: usize, col: usize, text: &str, fg: Rgb, bold: bool| {
+        for (i, c) in text.chars().enumerate() {
+            if let Some(cell) = grid.get_mut(row).and_then(|cells| cells.get_mut(col + i)) {
+                *cell = CellSnap {
+                    c,
+                    zerowidth: None,
+                    fg,
+                    bg: palette::BACKGROUND,
+                    flags: bold as u8 * BOLD,
+                };
+            }
+        }
+    };
+
+    put(1, 2, "KEYBOARD SHORTCUTS", palette::hud_bright(), true);
+    // A column holds the indent, the keys, the description and a gap.
+    let width = 2 + help::KEY_WIDTH + help::ACTION_WIDTH + 2;
+    let columns = if size.cols >= 2 + 2 * width { 2 } else { 1 };
+    let per_column = help::SECTIONS.len().div_ceil(columns);
+    for (index, sections) in help::SECTIONS.chunks(per_column).enumerate() {
+        let col = 2 + index * width;
+        let mut row = 3;
+        for (name, shortcuts) in sections {
+            put(row, col, name, palette::hud_dim(), true);
+            row += 1;
+            for (keys, action) in *shortcuts {
+                put(row, col + 2, keys, palette::hud_bright(), false);
+                put(row, col + 2 + help::KEY_WIDTH, action, palette::foreground(), false);
+                row += 1;
+            }
+            row += 1;
+        }
+    }
+    put(size.rows.saturating_sub(2), 2, "Press any key or click to close", palette::hud_dim(), false);
+    grid
 }
 
 /// The start-up readout laid out as terminal cells, with a cursor after the

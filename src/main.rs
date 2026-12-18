@@ -3,6 +3,7 @@
 
 mod config;
 mod glyphs;
+mod help;
 mod hud;
 mod icon;
 mod input;
@@ -17,6 +18,7 @@ mod search;
 mod sound;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,9 +37,9 @@ use winit::window::{CursorIcon, Icon, Theme, Window, WindowId};
 
 use config::{Config, ConfigFile};
 use input::MouseAction;
-use layout::{Axis, Direction, Node, Rect};
+use layout::{Axis, Direction, Divider, Node, Rect};
 use pty::{GridSize, Proxy, Session, UserEvent};
-use render::{Hit, PaneView, Renderer, Scene};
+use render::{Hit, HudHit, PaneView, Prompt, Renderer, Scene};
 use search::Search;
 use sound::Sound;
 
@@ -65,6 +67,13 @@ enum Action {
     Resize(Direction),
     /// Open or close the search bar.
     ToggleSearch,
+    /// Move the current tab one place right (`true`) or left.
+    MoveTab(bool),
+    RenameTab,
+    /// Show or hide the keyboard shortcuts.
+    ToggleHelp,
+    CycleFx,
+    CyclePhosphor,
 }
 
 impl Action {
@@ -85,6 +94,12 @@ impl Action {
             "split_down" => Self::Split(Some(Axis::Vertical)),
             "split_auto" => Self::Split(None),
             "search" => Self::ToggleSearch,
+            "move_tab_left" => Self::MoveTab(false),
+            "move_tab_right" => Self::MoveTab(true),
+            "rename_tab" => Self::RenameTab,
+            "help" => Self::ToggleHelp,
+            "cycle_fx" => Self::CycleFx,
+            "cycle_phosphor" => Self::CyclePhosphor,
             _ => {
                 if let Some(rest) = name.strip_prefix("focus_") {
                     Self::Focus(direction(rest)?)
@@ -108,6 +123,17 @@ struct Tab {
     root: Node,
     /// The pane that has the keyboard when this tab is showing.
     active: u64,
+    /// A name given by hand; otherwise the tab is named after its program.
+    name: Option<String>,
+}
+
+/// Something being dragged with the left mouse button.
+#[derive(Clone)]
+enum Drag {
+    /// The divider of the split at `path`, which shares out `area`.
+    Divider { path: Vec<bool>, axis: Axis, area: Rect },
+    /// The tab now at this position.
+    Tab(usize),
 }
 
 struct State {
@@ -119,7 +145,7 @@ struct State {
     next_pane: u64,
     /// Where the current tab's panes and the gaps between them are.
     rects: Vec<(u64, Rect)>,
-    dividers: Vec<Rect>,
+    dividers: Vec<Divider>,
     /// The last pane closed; the app should exit.
     quit: bool,
 
@@ -144,6 +170,15 @@ struct State {
 
     /// The search bar, while it is open.
     search: Option<Search>,
+    /// The new name being typed for the current tab.
+    rename: Option<String>,
+    /// The shortcuts screen is showing.
+    help: bool,
+    drag: Option<Drag>,
+    /// Where the mouse was at the last step of a tab drag.
+    drag_x: f32,
+    /// Time and tab of the latest click on a tab label.
+    last_tab_click: Option<(Instant, usize)>,
     sound: Sound,
 
     window: Arc<Window>,
@@ -176,9 +211,25 @@ impl State {
                 .tabs
                 .iter()
                 .enumerate()
-                .map(|(index, tab)| (tab_label(&self.pane_title(tab.active)), index == self.tab))
+                .map(|(index, tab)| (self.tab_title(tab), index == self.tab))
                 .collect(),
-            search: self.search.as_ref().map(|s| (s.query.clone(), s.current.is_some())),
+            prompt: match (&self.rename, &self.search) {
+                (Some(name), _) => Some(Prompt {
+                    label: "RENAME TAB ",
+                    text: name.clone(),
+                    warning: None,
+                    hint: "ENTER save  ESC cancel  (empty: name it after its program)",
+                }),
+                (None, Some(search)) => Some(Prompt {
+                    label: "SEARCH ",
+                    text: search.query.clone(),
+                    warning: (!search.query.is_empty() && search.current.is_none())
+                        .then_some("NO MATCH"),
+                    hint: "ENTER older  SHIFT+ENTER newer  ESC close",
+                }),
+                (None, None) => None,
+            },
+            help: self.help,
         };
         self.renderer.render(&scene);
     }
@@ -198,6 +249,15 @@ impl State {
         }
     }
 
+    fn tab_title(&self, tab: &Tab) -> String {
+        tab.name.clone().unwrap_or_else(|| tab_label(&self.pane_title(tab.active)))
+    }
+
+    /// The folder the current pane's shell is in, for new panes to start in.
+    fn current_folder(&self) -> Option<PathBuf> {
+        self.panes.get(&self.active_id()).and_then(|pane| pane.session.folder())
+    }
+
     fn rect_of(&self, id: u64) -> Rect {
         self.rects
             .iter()
@@ -215,18 +275,20 @@ impl State {
         settings: &Config,
         command: &[String],
         size: GridSize,
+        folder: Option<PathBuf>,
     ) -> anyhow::Result<u64> {
         let id = self.next_pane;
         let proxy = Proxy { proxy: self.proxy.clone(), pane: id };
-        let session = Session::spawn(size, proxy, command, settings)?;
+        let session = Session::spawn(size, proxy, command, settings, folder)?;
         self.next_pane += 1;
         self.panes.insert(id, Pane { session, title: String::new() });
         Ok(id)
     }
 
     fn new_tab(&mut self, settings: &Config, command: &[String]) -> anyhow::Result<()> {
-        let id = self.spawn_pane(settings, command, self.renderer.grid_size())?;
-        self.tabs.push(Tab { root: Node::Pane(id), active: id });
+        let folder = self.current_folder();
+        let id = self.spawn_pane(settings, command, self.renderer.grid_size(), folder)?;
+        self.tabs.push(Tab { root: Node::Pane(id), active: id, name: None });
         self.select_tab(self.tabs.len() - 1);
         Ok(())
     }
@@ -238,6 +300,7 @@ impl State {
         let before = self.active_id();
         self.tab = index;
         self.selecting = None;
+        self.rename = None;
         self.relayout();
         self.report_focus_change(before);
     }
@@ -284,7 +347,8 @@ impl State {
         if !roomy {
             return Ok(());
         }
-        let id = self.spawn_pane(settings, &[], size)?;
+        let folder = self.current_folder();
+        let id = self.spawn_pane(settings, &[], size, folder)?;
         let tab = &mut self.tabs[self.tab];
         tab.root.split(target, axis, id);
         tab.active = id;
@@ -390,6 +454,33 @@ impl State {
                 }
                 Ok(())
             }
+            Action::MoveTab(right) => {
+                let target = if right { self.tab + 1 } else { self.tab.wrapping_sub(1) };
+                if target < self.tabs.len() {
+                    self.tabs.swap(self.tab, target);
+                    self.tab = target;
+                    self.redraw();
+                }
+                Ok(())
+            }
+            Action::RenameTab => {
+                self.start_rename();
+                Ok(())
+            }
+            Action::ToggleHelp => {
+                self.toggle_help();
+                Ok(())
+            }
+            Action::CycleFx => {
+                self.renderer.cycle_fx();
+                self.window.request_redraw();
+                Ok(())
+            }
+            Action::CyclePhosphor => {
+                self.renderer.cycle_phosphor();
+                self.window.request_redraw();
+                Ok(())
+            }
             Action::ToggleSearch => {
                 self.search = match self.search.take() {
                     Some(_) => None,
@@ -409,6 +500,46 @@ impl State {
         if let Err(err) = result {
             log::error!("could not start a shell: {err:#}");
         }
+    }
+
+    fn toggle_help(&mut self) {
+        self.help = !self.help;
+        self.redraw();
+    }
+
+    /// Starts typing a new name for the current tab into the status strip.
+    fn start_rename(&mut self) {
+        let Some(tab) = self.tabs.get(self.tab) else { return };
+        self.search = None;
+        self.rename = Some(tab.name.clone().unwrap_or_default());
+        self.redraw();
+    }
+
+    /// A key pressed while a tab is being renamed.
+    fn on_rename_key(&mut self, event: &KeyEvent) {
+        let Some(mut name) = self.rename.take() else { return };
+        let (ctrl, alt) = (self.mods.control_key(), self.mods.alt_key());
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {}
+            Key::Named(NamedKey::Enter) => {
+                if let Some(tab) = self.tabs.get_mut(self.tab) {
+                    let name = name.trim();
+                    tab.name = (!name.is_empty()).then(|| name.to_string());
+                }
+            }
+            Key::Named(NamedKey::Backspace) => {
+                name.pop();
+                self.rename = Some(name);
+            }
+            _ => {
+                if !ctrl && !alt {
+                    let typed = event.text.as_deref().unwrap_or("");
+                    name.extend(typed.chars().filter(|c| !c.is_control()));
+                }
+                self.rename = Some(name);
+            }
+        }
+        self.redraw();
     }
 
     // ---- Input to the current pane ----
@@ -473,6 +604,22 @@ impl State {
             _ => None,
         };
 
+        // The shortcuts screen closes on any key (but not on a modifier alone).
+        if self.help {
+            let modifier = matches!(
+                event.logical_key,
+                Key::Named(NamedKey::Control | NamedKey::Shift | NamedKey::Alt | NamedKey::Super)
+            );
+            if !modifier {
+                self.toggle_help();
+            }
+            return;
+        }
+        if self.rename.is_some() {
+            self.on_rename_key(&event);
+            return;
+        }
+
         // Ctrl+Shift+F opens and closes search; while it is open the
         // keyboard edits the query.
         if ctrl && shift && !alt && code == Some(KeyCode::KeyF) {
@@ -509,6 +656,10 @@ impl State {
                 Some(KeyCode::KeyT) => action = Some(Action::NewTab),
                 Some(KeyCode::KeyW) => action = Some(Action::ClosePane),
                 Some(KeyCode::Tab) => action = Some(Action::PrevTab),
+                Some(KeyCode::KeyR) => action = Some(Action::RenameTab),
+                Some(KeyCode::Slash) => action = Some(Action::ToggleHelp),
+                Some(KeyCode::PageUp) => action = Some(Action::MoveTab(false)),
+                Some(KeyCode::PageDown) => action = Some(Action::MoveTab(true)),
                 _ => {}
             }
         } else if ctrl && !shift && !alt {
@@ -670,10 +821,25 @@ impl State {
 
     /// Shows a hand over a link while Ctrl is held, the text cursor otherwise.
     fn update_pointer(&mut self) {
-        let over_link = self.mods.control_key()
+        let (x, y) = self.pointer();
+        let divider = self.dividers.iter().find(|divider| divider.rect.contains(x, y));
+        let icon = if self.renderer.hud_at(x, y).is_some() {
+            CursorIcon::Pointer
+        } else if self.help {
+            CursorIcon::Default
+        } else if let Some(divider) = divider {
+            match divider.axis {
+                Axis::Horizontal => CursorIcon::ColResize,
+                Axis::Vertical => CursorIcon::RowResize,
+            }
+        } else if self.mods.control_key()
             && self.selecting.is_none()
-            && self.link_under_mouse().is_some();
-        let icon = if over_link { CursorIcon::Pointer } else { CursorIcon::Text };
+            && self.link_under_mouse().is_some()
+        {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Text
+        };
         if icon != self.pointer_icon {
             self.pointer_icon = icon;
             self.window.set_cursor(icon);
@@ -694,9 +860,63 @@ impl State {
         }
     }
 
+    /// A click on a tab label: switch to it, and start a drag to reorder.
+    /// A double click renames it.
+    fn click_tab(&mut self, index: usize, x: f32) {
+        let now = Instant::now();
+        let double = self
+            .last_tab_click
+            .is_some_and(|(at, tab)| tab == index && now.duration_since(at) < MULTI_CLICK);
+        self.last_tab_click = Some((now, index));
+        self.select_tab(index);
+        if double {
+            self.start_rename();
+        } else {
+            self.drag = Some(Drag::Tab(index));
+            self.drag_x = x;
+        }
+    }
+
+    /// The mouse moved with something held.
+    fn on_drag(&mut self, drag: Drag) {
+        let (x, y) = self.pointer();
+        match drag {
+            Drag::Divider { path, axis, area } => {
+                // Put the middle of the gap under the mouse.
+                let gap = self.renderer.pane_gap();
+                let share = match axis {
+                    Axis::Horizontal => (x - area.x - gap / 2.0) / (area.w - gap).max(1.0),
+                    Axis::Vertical => (y - area.y - gap / 2.0) / (area.h - gap).max(1.0),
+                };
+                let Some(tab) = self.tabs.get_mut(self.tab) else { return };
+                if tab.root.set_ratio(&path, share) {
+                    self.relayout();
+                }
+            }
+            Drag::Tab(from) => {
+                let before = std::mem::replace(&mut self.drag_x, x);
+                let Some(HudHit::Tab(over)) = self.renderer.hud_at(x, y) else { return };
+                // Labels differ in width, so only move the tab while the
+                // mouse is travelling towards its new place; otherwise it
+                // could flip back and forth under a still pointer.
+                let towards = (over > from && x > before) || (over < from && x < before);
+                if towards && from < self.tabs.len() && over < self.tabs.len() {
+                    let tab = self.tabs.remove(from);
+                    self.tabs.insert(over, tab);
+                    self.tab = over;
+                    self.drag = Some(Drag::Tab(over));
+                    self.redraw();
+                }
+            }
+        }
+    }
+
     fn on_mouse_button(&mut self, button: MouseButton, pressed: bool) {
-        // A release goes to whichever pane was sent the press.
         if !pressed {
+            if button == MouseButton::Left && self.drag.take().is_some() {
+                return;
+            }
+            // A release goes to whichever pane was sent the press.
             if let Some((id, code)) = self.reported.take() {
                 let hit = self.hit(id);
                 self.report_mouse(id, code, MouseAction::Release, hit);
@@ -705,10 +925,34 @@ impl State {
         }
 
         if pressed {
+            // A click anywhere closes the shortcuts screen.
+            if self.help {
+                self.toggle_help();
+                return;
+            }
             let (x, y) = self.pointer();
             if button == MouseButton::Left {
-                if let Some(index) = self.renderer.tab_at(x, y) {
-                    self.select_tab(index);
+                // The title bar: tabs and the look and help buttons.
+                match self.renderer.hud_at(x, y) {
+                    Some(HudHit::Tab(index)) => return self.click_tab(index, x),
+                    Some(HudHit::Fx) => {
+                        self.renderer.cycle_fx();
+                        return self.window.request_redraw();
+                    }
+                    Some(HudHit::Phosphor) => {
+                        self.renderer.cycle_phosphor();
+                        return self.window.request_redraw();
+                    }
+                    Some(HudHit::Help) => return self.toggle_help(),
+                    None => {}
+                }
+                // A divider between panes: start dragging it.
+                if let Some(divider) = self.dividers.iter().find(|d| d.rect.contains(x, y)) {
+                    self.drag = Some(Drag::Divider {
+                        path: divider.path.clone(),
+                        axis: divider.axis,
+                        area: divider.area,
+                    });
                     return;
                 }
             }
@@ -797,6 +1041,10 @@ impl State {
 
     fn on_mouse_move(&mut self, position: PhysicalPosition<f64>) {
         self.mouse = position;
+        if let Some(drag) = self.drag.clone() {
+            self.on_drag(drag);
+            return;
+        }
         self.update_pointer();
 
         if let Some(id) = self.selecting {
@@ -1014,6 +1262,11 @@ impl App {
             last_click: None,
             pointer_icon: CursorIcon::Text,
             search: None,
+            rename: None,
+            help: false,
+            drag: None,
+            drag_x: 0.0,
+            last_tab_click: None,
             sound: Sound::new(settings.sound),
             window,
         };

@@ -17,6 +17,7 @@ This builds the program, copies it to `%LOCALAPPDATA%\Programs\HackTerm` and add
 | Action | Keys |
 |---|---|
 | Copy / paste | Ctrl+Shift+C / Ctrl+Shift+V (Ctrl+C copies when text is selected; Ctrl+V and right-click paste) |
+| Show all shortcuts | Ctrl+Shift+/, or click **? KEYS** in the title bar |
 | Search scrollback | Ctrl+Shift+F, then Enter (older), Shift+Enter (newer), Esc |
 | Open a link | Ctrl+click |
 | Scroll back | Mouse wheel, Shift+PageUp / Shift+PageDown |
@@ -24,13 +25,15 @@ This builds the program, copies it to `%LOCALAPPDATA%\Programs\HackTerm` and add
 | Close pane | Ctrl+Shift+W |
 | Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab |
 | Jump to tab 1–9 | Ctrl+Alt+1…9 |
+| Move the tab left / right | Ctrl+Shift+PageUp / Ctrl+Shift+PageDown, or drag it |
+| Rename the tab | Ctrl+Shift+R, or double-click it |
 | Split right / down / automatically | Alt+Shift+Plus / Alt+Shift+Minus / Alt+Shift+D |
 | Move between panes | Alt+Arrow |
-| Resize the current pane | Alt+Shift+Arrow |
-| Cycle effects (off, clean, CRT) | Ctrl+Shift+E |
-| Cycle phosphor (green, amber, ice, full colour) | Ctrl+Shift+P |
+| Resize the current pane | Alt+Shift+Arrow, or drag the divider |
+| Cycle effects (off, clean, CRT) | Ctrl+Shift+E, or click **FX** in the title bar |
+| Cycle phosphor (green, amber, ice, full colour) | Ctrl+Shift+P, or click **PHOSPHOR** |
 
-Hold Shift to select text with the mouse in programs that capture it.
+Hold Shift to select text with the mouse in programs that capture it. New tabs and panes start in the folder the current pane is in.
 
 ## Settings
 

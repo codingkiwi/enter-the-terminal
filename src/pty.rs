@@ -1,6 +1,7 @@
 //! The shell process and the emulation core that interprets its output.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
@@ -71,6 +72,8 @@ pub struct Session {
     sender: EventLoopSender,
     size: GridSize,
     program: String,
+    /// Process id of the program, when known.
+    pid: Option<u32>,
 }
 
 impl Session {
@@ -82,6 +85,7 @@ impl Session {
         proxy: Proxy,
         command: &[String],
         settings: &config::Config,
+        folder: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
         tty::setup_env();
 
@@ -93,10 +97,14 @@ impl Session {
             None => (default_shell(), Vec::new()),
         };
         let shell = tty::Shell::new(program.clone(), args);
-        let working_directory = match settings.shell.working_directory.as_str() {
-            "" => std::env::current_dir().ok(),
-            dir => Some(dir.into()),
-        };
+        // `folder` (the folder of the pane this one was opened from) wins
+        // over the settings, which win over where the app was started.
+        let working_directory = folder.filter(|dir| dir.is_dir()).or_else(|| {
+            match settings.shell.working_directory.as_str() {
+                "" => std::env::current_dir().ok(),
+                dir => Some(dir.into()),
+            }
+        });
         #[allow(unused_mut)]
         let mut options = tty::Options {
             shell: Some(shell),
@@ -108,6 +116,10 @@ impl Session {
             options.escape_args = true;
         }
         let pty = tty::new(&options, size.window_size(), 0)?;
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map(|pid| pid.get());
+        #[cfg(not(windows))]
+        let pid = Some(pty.child().id());
 
         let config = term_config(settings.terminal.scrollback);
         let term = Arc::new(FairMutex::new(Term::new(config, &size, proxy.clone())));
@@ -116,12 +128,17 @@ impl Session {
         let sender = pty_loop.channel();
         pty_loop.spawn();
 
-        Ok(Self { term, sender, size, program })
+        Ok(Self { term, sender, size, program, pid })
     }
 
     /// The program running in this session.
     pub fn program(&self) -> &str {
         &self.program
+    }
+
+    /// The folder the program is currently in, if it can be read.
+    pub fn folder(&self) -> Option<PathBuf> {
+        folder_of(self.pid?)
     }
 
     pub fn size(&self) -> GridSize {
@@ -153,6 +170,19 @@ impl Session {
     }
 }
 
+/// The current folder of a running process.
+fn folder_of(pid: u32) -> Option<PathBuf> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new().ok()?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
+    );
+    system.process(pid)?.cwd().map(PathBuf::from)
+}
+
 fn term_config(scrollback: usize) -> Config {
     Config { scrolling_history: scrollback, ..Default::default() }
 }
@@ -172,5 +202,26 @@ fn default_shell() -> String {
         }
     } else {
         std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_folder_another_program_is_in() {
+        let folder = std::env::temp_dir().canonicalize().unwrap();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "4", "127.0.0.1"])
+            .current_dir(&folder)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let found = folder_of(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(found.and_then(|path| path.canonicalize().ok()), Some(folder));
     }
 }

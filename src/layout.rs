@@ -11,6 +11,10 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
     fn center(&self) -> (f32, f32) {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
     }
@@ -43,6 +47,18 @@ impl Direction {
 }
 
 const MIN_RATIO: f32 = 0.1;
+
+/// The gap between the two halves of a split.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Divider {
+    pub rect: Rect,
+    pub axis: Axis,
+    /// The space the split shares out.
+    pub area: Rect,
+    /// Where the split is in the tree: at each level, false for the first
+    /// child and true for the second.
+    pub path: Vec<bool>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
@@ -148,38 +164,66 @@ impl Node {
         true
     }
 
-    /// Lays the tree out in `area`, leaving `gap` pixels between panes.
-    /// Appends each pane's rectangle and each divider's gap rectangle.
-    pub fn arrange(&self, area: Rect, gap: f32, panes: &mut Vec<(u64, Rect)>, dividers: &mut Vec<Rect>) {
-        match self {
-            Node::Pane(id) => panes.push((*id, area)),
-            Node::Split { axis, ratio, first, second } => match axis {
-                Axis::Horizontal => {
-                    let first_w = ((area.w - gap) * ratio).round().max(0.0);
-                    let second_x = area.x + first_w + gap;
-                    first.arrange(Rect { w: first_w, ..area }, gap, panes, dividers);
-                    dividers.push(Rect { x: area.x + first_w, w: gap, ..area });
-                    second.arrange(
-                        Rect { x: second_x, w: (area.x + area.w - second_x).max(0.0), ..area },
-                        gap,
-                        panes,
-                        dividers,
-                    );
-                }
-                Axis::Vertical => {
-                    let first_h = ((area.h - gap) * ratio).round().max(0.0);
-                    let second_y = area.y + first_h + gap;
-                    first.arrange(Rect { h: first_h, ..area }, gap, panes, dividers);
-                    dividers.push(Rect { y: area.y + first_h, h: gap, ..area });
-                    second.arrange(
-                        Rect { y: second_y, h: (area.y + area.h - second_y).max(0.0), ..area },
-                        gap,
-                        panes,
-                        dividers,
-                    );
-                }
-            },
+    /// Sets the share of the split at `path` given to its first child.
+    pub fn set_ratio(&mut self, path: &[bool], value: f32) -> bool {
+        let Node::Split { ratio, first, second, .. } = self else { return false };
+        match path.split_first() {
+            None => {
+                *ratio = value.clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+                true
+            }
+            Some((false, rest)) => first.set_ratio(rest, value),
+            Some((true, rest)) => second.set_ratio(rest, value),
         }
+    }
+
+    /// Lays the tree out in `area`, leaving `gap` pixels between panes.
+    /// Appends each pane's rectangle and each split's divider.
+    pub fn arrange(&self, area: Rect, gap: f32, panes: &mut Vec<(u64, Rect)>, dividers: &mut Vec<Divider>) {
+        self.arrange_at(area, gap, &mut Vec::new(), panes, dividers);
+    }
+
+    fn arrange_at(
+        &self,
+        area: Rect,
+        gap: f32,
+        path: &mut Vec<bool>,
+        panes: &mut Vec<(u64, Rect)>,
+        dividers: &mut Vec<Divider>,
+    ) {
+        let Node::Split { axis, ratio, first, second } = self else {
+            if let Node::Pane(id) = self {
+                panes.push((*id, area));
+            }
+            return;
+        };
+        let (first_area, gap_rect, second_area) = match axis {
+            Axis::Horizontal => {
+                let first_w = ((area.w - gap) * ratio).round().max(0.0);
+                let second_x = area.x + first_w + gap;
+                (
+                    Rect { w: first_w, ..area },
+                    Rect { x: area.x + first_w, w: gap, ..area },
+                    Rect { x: second_x, w: (area.x + area.w - second_x).max(0.0), ..area },
+                )
+            }
+            Axis::Vertical => {
+                let first_h = ((area.h - gap) * ratio).round().max(0.0);
+                let second_y = area.y + first_h + gap;
+                (
+                    Rect { h: first_h, ..area },
+                    Rect { y: area.y + first_h, h: gap, ..area },
+                    Rect { y: second_y, h: (area.y + area.h - second_y).max(0.0), ..area },
+                )
+            }
+        };
+        dividers.push(Divider { rect: gap_rect, axis: *axis, area, path: path.clone() });
+        path.push(false);
+        first.arrange_at(first_area, gap, path, panes, dividers);
+        path.pop();
+        path.push(true);
+        second.arrange_at(second_area, gap, path, panes, dividers);
+        path.pop();
     }
 }
 
@@ -217,7 +261,7 @@ mod tests {
 
     const AREA: Rect = Rect { x: 0.0, y: 0.0, w: 1010.0, h: 610.0 };
 
-    fn arranged(node: &Node) -> (Vec<(u64, Rect)>, Vec<Rect>) {
+    fn arranged(node: &Node) -> (Vec<(u64, Rect)>, Vec<Divider>) {
         let (mut panes, mut dividers) = (Vec::new(), Vec::new());
         node.arrange(AREA, 10.0, &mut panes, &mut dividers);
         (panes, dividers)
@@ -238,7 +282,26 @@ mod tests {
         assert_eq!(panes[1], (2, Rect { x: 510.0, y: 0.0, w: 500.0, h: 300.0 }));
         assert_eq!(panes[2], (3, Rect { x: 510.0, y: 310.0, w: 500.0, h: 300.0 }));
         assert_eq!(dividers.len(), 2);
-        assert_eq!(dividers[0], Rect { x: 500.0, y: 0.0, w: 10.0, h: 610.0 });
+        assert_eq!(dividers[0].rect, Rect { x: 500.0, y: 0.0, w: 10.0, h: 610.0 });
+        assert!(dividers[0].path.is_empty());
+        // The split of panes 2 and 3 is the second child of the root.
+        assert_eq!(dividers[1].rect, Rect { x: 510.0, y: 300.0, w: 500.0, h: 10.0 });
+        assert_eq!((dividers[1].axis, dividers[1].area.x), (Axis::Vertical, 510.0));
+        assert_eq!(dividers[1].path, vec![true]);
+    }
+
+    #[test]
+    fn dragging_a_divider_sets_its_split() {
+        let mut node = three();
+        assert!(node.set_ratio(&[true], 0.25));
+        assert!(node.set_ratio(&[], 0.7));
+        let (panes, _) = arranged(&node);
+        assert_eq!(panes[0].1.w, 700.0);
+        assert_eq!(panes[1].1.h, 150.0);
+        // Out-of-range shares are limited; a path to a pane changes nothing.
+        assert!(node.set_ratio(&[], 5.0));
+        assert_eq!(arranged(&node).0[0].1.w, 900.0);
+        assert!(!node.set_ratio(&[false], 0.5));
     }
 
     #[test]
