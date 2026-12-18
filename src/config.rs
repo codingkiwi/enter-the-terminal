@@ -17,6 +17,7 @@ pub struct Config {
     pub effects: Effects,
     pub shell: Shell,
     pub terminal: Terminal,
+    pub sound: SoundConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -102,6 +103,23 @@ impl Default for Terminal {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoundConfig {
+    /// Play a chirp when a program rings the bell.
+    pub bell: bool,
+    /// Play a soft click for each key typed.
+    pub keys: bool,
+    /// 0.0 is silent, 1.0 is full volume.
+    pub volume: f32,
+}
+
+impl Default for SoundConfig {
+    fn default() -> Self {
+        Self { bell: true, keys: false, volume: 0.5 }
+    }
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut config: Config = toml::from_str(text).map_err(|err| err.message().to_string())?;
@@ -109,6 +127,8 @@ impl Config {
         config.font.size = config.font.size.clamp(6.0, 72.0);
         config.font.line_height = config.font.line_height.clamp(1.0, 2.5);
         config.terminal.scrollback = config.terminal.scrollback.min(1_000_000);
+        let volume = config.sound.volume;
+        config.sound.volume = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 0.5 };
         let e = &mut config.effects;
         for value in [
             &mut e.glow,
@@ -151,7 +171,7 @@ flicker = 1.0
 noise = 1.0
 fringing = 1.0
 
-# Applies the next time the terminal starts.
+# Applies to tabs and panes opened after the change.
 [shell]
 program = ""             # empty: PowerShell 7 if installed, else Windows PowerShell
 args = []
@@ -159,6 +179,11 @@ working_directory = ""   # empty: wherever the terminal was launched from
 
 [terminal]
 scrollback = 10000       # lines of history
+
+[sound]
+bell = true      # chirp when a program rings the bell
+keys = false     # soft click for each key typed
+volume = 0.5     # 0.0 silent to 1.0 full
 "#;
 
 /// `%APPDATA%\hackterm\config.toml` on Windows, `~/.config/hackterm/config.toml` elsewhere.

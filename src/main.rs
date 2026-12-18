@@ -4,13 +4,17 @@
 mod config;
 mod glyphs;
 mod hud;
+mod icon;
 mod input;
 mod layout;
+mod links;
 mod look;
 mod palette;
 mod post;
 mod pty;
 mod render;
+mod search;
+mod sound;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point};
+use alacritty_terminal::index::{Column, Direction as Towards, Point};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::Rgb as AnsiRgb;
@@ -27,13 +31,15 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Theme, Window, WindowId};
+use winit::window::{CursorIcon, Icon, Theme, Window, WindowId};
 
 use config::{Config, ConfigFile};
 use input::MouseAction;
 use layout::{Axis, Direction, Node, Rect};
 use pty::{GridSize, Proxy, Session, UserEvent};
 use render::{Hit, PaneView, Renderer, Scene};
+use search::Search;
+use sound::Sound;
 
 const TITLE: &str = "HACKTERM";
 /// How often the status strip (clock, CPU, memory, network) updates.
@@ -57,6 +63,8 @@ enum Action {
     Split(Option<Axis>),
     Focus(Direction),
     Resize(Direction),
+    /// Open or close the search bar.
+    ToggleSearch,
 }
 
 impl Action {
@@ -76,6 +84,7 @@ impl Action {
             "split_right" => Self::Split(Some(Axis::Horizontal)),
             "split_down" => Self::Split(Some(Axis::Vertical)),
             "split_auto" => Self::Split(None),
+            "search" => Self::ToggleSearch,
             _ => {
                 if let Some(rest) = name.strip_prefix("focus_") {
                     Self::Focus(direction(rest)?)
@@ -130,6 +139,12 @@ struct State {
     reported_cell: Option<(usize, usize)>,
     /// Time, cell and count of the latest left click.
     last_click: Option<(Instant, (usize, usize), u8)>,
+    /// The mouse pointer shape now showing.
+    pointer_icon: CursorIcon,
+
+    /// The search bar, while it is open.
+    search: Option<Search>,
+    sound: Sound,
 
     window: Arc<Window>,
 }
@@ -163,6 +178,7 @@ impl State {
                 .enumerate()
                 .map(|(index, tab)| (tab_label(&self.pane_title(tab.active)), index == self.tab))
                 .collect(),
+            search: self.search.as_ref().map(|s| (s.query.clone(), s.current.is_some())),
         };
         self.renderer.render(&scene);
     }
@@ -244,6 +260,7 @@ impl State {
         if before == now {
             return;
         }
+        self.search = None;
         for (id, sequence) in [(before, &b"\x1b[O"[..]), (now, &b"\x1b[I"[..])] {
             if self.mode(id).contains(TermMode::FOCUS_IN_OUT) {
                 self.panes[&id].session.write(sequence);
@@ -286,6 +303,9 @@ impl State {
         }
         if self.reported.is_some_and(|(pane, _)| pane == id) {
             self.reported = None;
+        }
+        if self.search.as_ref().is_some_and(|search| search.pane == id) {
+            self.search = None;
         }
 
         let Some(index) = self.tabs.iter().position(|tab| tab.root.contains(id)) else { return };
@@ -370,6 +390,14 @@ impl State {
                 }
                 Ok(())
             }
+            Action::ToggleSearch => {
+                self.search = match self.search.take() {
+                    Some(_) => None,
+                    None => Some(Search::new(self.active_id())),
+                };
+                self.redraw();
+                Ok(())
+            }
             Action::Resize(direction) => {
                 let id = self.active_id();
                 if self.tabs[self.tab].root.resize(id, direction, RESIZE_STEP) {
@@ -444,6 +472,17 @@ impl State {
             Some(KeyCode::ArrowDown) => Some(Direction::Down),
             _ => None,
         };
+
+        // Ctrl+Shift+F opens and closes search; while it is open the
+        // keyboard edits the query.
+        if ctrl && shift && !alt && code == Some(KeyCode::KeyF) {
+            self.perform(Action::ToggleSearch, settings);
+            return;
+        }
+        if self.search.is_some() {
+            self.on_search_key(&event, code);
+            return;
+        }
 
         let mut action = None;
         if ctrl && shift && !alt {
@@ -538,8 +577,49 @@ impl State {
         }
 
         if let Some(bytes) = input::key_to_bytes(&event, self.mods, self.mode(self.active_id())) {
+            self.sound.key();
             self.send(bytes);
         }
+    }
+
+    /// A key pressed while the search bar is open.
+    fn on_search_key(&mut self, event: &KeyEvent, code: Option<KeyCode>) {
+        let Some(mut search) = self.search.take() else { return };
+        // The search closes if its pane has gone.
+        let Some(pane) = self.panes.get(&search.pane) else { return };
+        let (ctrl, shift, alt) =
+            (self.mods.control_key(), self.mods.shift_key(), self.mods.alt_key());
+        let mut open = true;
+        {
+            let mut term = pane.session.term.lock();
+            let mut typed = String::new();
+            match &event.logical_key {
+                // The match stays selected after closing, ready to copy.
+                Key::Named(NamedKey::Escape) => open = false,
+                Key::Named(NamedKey::Enter) => {
+                    search.step(&mut *term, if shift { Towards::Right } else { Towards::Left });
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    search.query.pop();
+                    search.refresh(&mut *term);
+                }
+                _ if ctrl && !alt && code == Some(KeyCode::KeyV) => {
+                    let pasted = get_clipboard().unwrap_or_default();
+                    typed.push_str(pasted.lines().next().unwrap_or(""));
+                }
+                _ if !ctrl && !alt => typed.push_str(event.text.as_deref().unwrap_or("")),
+                _ => {}
+            }
+            typed.retain(|c| !c.is_control());
+            if !typed.is_empty() {
+                search.query.push_str(&typed);
+                search.refresh(&mut *term);
+            }
+        }
+        if open {
+            self.search = Some(search);
+        }
+        self.redraw();
     }
 
     fn scroll(&mut self, id: u64, scroll: Scroll) {
@@ -575,6 +655,29 @@ impl State {
     fn hit(&self, id: u64) -> Hit {
         let (x, y) = self.pointer();
         self.renderer.hit_in(self.rect_of(id), x, y)
+    }
+
+    /// The web link under the mouse, if any.
+    fn link_under_mouse(&self) -> Option<String> {
+        let id = self.pane_under_mouse()?;
+        let hit = self.hit(id);
+        if hit.above || hit.below {
+            return None;
+        }
+        let term = self.panes.get(&id)?.session.term.lock();
+        links::link_at(&*term, grid_point(&*term, hit))
+    }
+
+    /// Shows a hand over a link while Ctrl is held, the text cursor otherwise.
+    fn update_pointer(&mut self) {
+        let over_link = self.mods.control_key()
+            && self.selecting.is_none()
+            && self.link_under_mouse().is_some();
+        let icon = if over_link { CursorIcon::Pointer } else { CursorIcon::Text };
+        if icon != self.pointer_icon {
+            self.pointer_icon = icon;
+            self.window.set_cursor(icon);
+        }
     }
 
     /// True when the program in a pane has asked to receive mouse events.
@@ -619,6 +722,17 @@ impl State {
 
         let id = self.active_id();
         let hit = self.hit(id);
+        // Ctrl+click opens a link.
+        if pressed
+            && button == MouseButton::Left
+            && self.mods.control_key()
+            && !self.mouse_reporting(id)
+        {
+            if let Some(url) = self.link_under_mouse() {
+                links::open(&url);
+                return;
+            }
+        }
         if pressed && self.mouse_reporting(id) {
             let code = match button {
                 MouseButton::Left => input::MOUSE_LEFT,
@@ -683,6 +797,7 @@ impl State {
 
     fn on_mouse_move(&mut self, position: PhysicalPosition<f64>) {
         self.mouse = position;
+        self.update_pointer();
 
         if let Some(id) = self.selecting {
             let hit = self.hit(id);
@@ -780,6 +895,7 @@ impl State {
         }
         let Some(pane) = self.panes.get_mut(&id) else { return };
         match event {
+            TermEvent::Bell => self.sound.bell(),
             TermEvent::Wakeup => {
                 // Output in a tab that is not showing needs no redraw.
                 if self.rects.iter().any(|(shown, _)| *shown == id) {
@@ -862,6 +978,7 @@ impl App {
         let attributes = Window::default_attributes()
             .with_title(TITLE)
             .with_theme(Some(Theme::Dark))
+            .with_window_icon(Icon::from_rgba(icon::rgba(64), 64, 64).ok())
             .with_inner_size(LogicalSize::new(1100.0, 700.0))
             // `HACKTERM_INACTIVE=1` opens the window without taking the
             // keyboard, so an automated run cannot swallow someone's typing.
@@ -895,6 +1012,9 @@ impl App {
             reported: None,
             reported_cell: None,
             last_click: None,
+            pointer_icon: CursorIcon::Text,
+            search: None,
+            sound: Sound::new(settings.sound),
             window,
         };
         state.new_tab(settings, &self.command)?;
@@ -929,6 +1049,7 @@ impl App {
             if self.settings.poll() {
                 let settings = &self.settings.config;
                 state.renderer.apply_config(settings, self.settings.error.is_some());
+                state.sound.configure(settings.sound);
                 for pane in state.panes.values() {
                     pane.session.set_scrollback(settings.terminal.scrollback);
                 }
@@ -996,7 +1117,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => state.render(),
             WindowEvent::Focused(focused) => state.on_focus(focused),
-            WindowEvent::ModifiersChanged(mods) => state.mods = mods.state(),
+            WindowEvent::ModifiersChanged(mods) => {
+                state.mods = mods.state();
+                state.update_pointer();
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 state.on_key(event, settings);
             }

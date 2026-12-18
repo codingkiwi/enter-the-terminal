@@ -803,7 +803,21 @@ impl Renderer {
             hud::span("   PHOSPHOR ", palette::hud_dim()),
             hud::span(self.look.phosphor.label(), palette::hud_bright()),
         ]);
-        let bottom_left = self.stats.spans();
+        // An open search takes over the left of the status strip.
+        let bottom_left = match &scene.search {
+            Some((query, found)) => {
+                let mut spans = vec![
+                    hud::span("SEARCH ", palette::hud_dim()),
+                    (format!("{query}\u{2588}"), palette::hud_bright(), true),
+                ];
+                if !query.is_empty() && !found {
+                    spans.push(("   NO MATCH".to_string(), hud::WARN, true));
+                }
+                spans.push(hud::span("   ENTER older  SHIFT+ENTER newer  ESC close", palette::hud_dim()));
+                spans
+            }
+            None => self.stats.spans(),
+        };
         let bottom_right = vec![
             hud::span(format!("{cols}x{rows}"), palette::hud_bright()),
             hud::span("   ", palette::hud_dim()),
@@ -1063,6 +1077,8 @@ pub struct Scene<'a> {
     pub dividers: &'a [Rect],
     /// Title of each tab and whether it is the current one.
     pub tabs: Vec<(String, bool)>,
+    /// The text being searched for and whether it was found, while a search is open.
+    pub search: Option<(String, bool)>,
 }
 
 /// The end of `text` that fits in `max` characters, marked when cut.
